@@ -125,6 +125,7 @@ dmypy.json
 
 # Additional
 .vscode/
+junk/
 
 # Keys and secrets
 *.pem

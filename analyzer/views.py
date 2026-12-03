@@ -3,6 +3,7 @@ from django.http import StreamingHttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 import os
 import io
+import time
 from datetime import datetime
 import pdfplumber
 from google import genai
@@ -138,20 +139,49 @@ The current absolute reference year is: {current_year}. Any date equal to or bef
 """
 
     def event_stream():
-        try:
-            client = genai.Client(api_key=api_key)
-            response = client.models.generate_content_stream(
-                model='gemini-3.5-flash',
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT
-                )
-            )
-            for chunk in response:
-                if chunk.text:
-                    yield chunk.text
-        except Exception as e:
-            yield f"\n\n[ERROR] An error occurred during analysis: {str(e)}"
+        # Models to try: default model first, followed by fallbacks
+        models_to_try = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash']
+        client = genai.Client(api_key=api_key)
+        max_retries = 3
+        yielded_any_chunks = False
+        completed = False
+
+        for model_name in models_to_try:
+            if completed:
+                break
+            for attempt in range(max_retries):
+                try:
+                    response = client.models.generate_content_stream(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=SYSTEM_PROMPT
+                        )
+                    )
+                    for chunk in response:
+                        if chunk.text:
+                            yielded_any_chunks = True
+                            yield chunk.text
+                    completed = True
+                    return
+                except Exception as e:
+                    err_msg = str(e)
+                    is_overloaded = any(k in err_msg.lower() for k in ["503", "unavailable", "high demand", "resource_exhausted", "429"])
+
+                    # If no chunks have been sent yet, we can safely retry or switch to the next fallback model
+                    if not yielded_any_chunks:
+                        if is_overloaded and attempt < max_retries - 1:
+                            time.sleep(2 ** attempt)
+                            continue
+                        # Exhausted attempts on this model without yielding, fall back to next model
+                        break
+                    else:
+                        # Interrupted mid-stream after partial text was already displayed
+                        yield f"\n\n[ERROR] Analysis stream interrupted due to temporary server demand: {err_msg}"
+                        return
+
+        if not completed and not yielded_any_chunks:
+            yield "\n\n[ERROR] All Gemini model endpoints are currently experiencing temporary high demand. Please try again in a few moments."
 
     response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
     # Prevent caching of response stream
